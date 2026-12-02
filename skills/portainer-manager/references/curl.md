@@ -160,7 +160,50 @@ curl -s -X POST -H "$H" "$PT/api/stacks/3/start?endpointId=1" -w '%{http_code}\n
 }
 ```
 
-## 10. 用 CLI 替代这些 curl
+## 10. 日志（注意剥帧头）
+
+```bash
+# 服务 → 找它最新的容器
+SID=$(curl -s -H "$H" $PT/api/endpoints/1/docker/services | jq -r '.[]|select(.Spec.Name=="cyber-security_api")|.ID')
+CID=$(curl -s -H "$H" $PT/api/endpoints/1/docker/containers/json?all=1 \
+  | jq -r --arg s "$SID" '.[]|select(.Labels["com.docker.swarm.service.id"]==$s)|.Id' | head -1)
+
+# 原始日志带 8 字节帧头（\x01\x00\x00\x00 + 4 字节长度），直接打印会是乱码
+curl -s -H "$H" "$PT/api/endpoints/1/docker/containers/$CID/logs?stdout=1&stderr=1&tail=50&timestamps=false" \
+  | tr -d '\000' | sed 's/^\x01//'
+# 时间过滤：since/until 支持 Unix 秒或 RFC3339
+curl -s -H "$H" "$PT/api/endpoints/1/docker/containers/$CID/logs?tail=200&since=2026-12-02T10:00:00Z"
+```
+
+## 11. 改单个服务（不经栈）
+
+```bash
+SID=$(curl -s -H "$H" $PT/api/endpoints/1/docker/services | jq -r '.[]|select(.Spec.Name=="cyber-security_api")|.ID')
+# 1) 取当前服务，Version.Index 是乐观锁版本号
+INSPECT=$(curl -s -H "$H" $PT/api/endpoints/1/docker/services/$SID)
+VER=$(echo "$INSPECT" | jq -r .Version.Index)
+
+# 2) 改 Spec：加一个环境变量 + 一个只读 bind 挂载，其余原样回填
+BODY=$(echo "$INSPECT" | jq '{
+  version: .Version.Index,
+  Name: .Spec.Name,
+  Labels: (.Spec.Labels // {}),
+  TaskTemplate: (.Spec.TaskTemplate | .ContainerSpec.Env += ["LOG_LEVEL=debug"]
+    | .ContainerSpec.Mounts = ((.ContainerSpec.Mounts // []) + [{Type:"bind",Source:"/data/app",Target:"/app/data",ReadOnly:true}])),
+  Mode: .Spec.Mode,
+  UpdateConfig: (.Spec.UpdateConfig // {}),
+  RollbackConfig: (.Spec.RollbackConfig // {}),
+  EndpointSpec: (.Spec.EndpointSpec // {})
+}')
+
+# 3) POST update（注意：是 POST，不是 PUT；PUT 必 404）
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' -d "$BODY" \
+  "$PT/api/endpoints/1/docker/services/$SID/update?version=$VER" | jq
+```
+
+**必须整体回填 Spec**：Docker 是「替换」不是「打补丁」，漏传的字段会被清空。
+
+## 12. 用 CLI 替代这些 curl
 
 CLI 已封装上述绝大多数场景，优先用它（自动处理鉴权、表格渲染、危险操作确认）：
 

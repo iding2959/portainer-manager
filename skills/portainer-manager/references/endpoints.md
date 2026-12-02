@@ -37,22 +37,23 @@ JWT 默认 8 小时有效。CLI 进程内缓存，不落盘。
 | 通道 | 前缀 | 能力 |
 |---|---|---|
 | **Portainer 管理面** | `/api/*` | 栈 CRUD、用户/团队、仓库、设置、系统状态 |
-| **Docker API 透传** | `/api/endpoints/{id}/docker/*` | 服务/节点/任务/容器/网络/卷/镜像 **只读** |
+| **Docker API 透传** | `/api/endpoints/{id}/docker/*` | 读写都通：查询 + `POST …/update`、`POST …/create`、`DELETE` |
 
-### ⚠️ 透传层的方法白名单是不一致的
+### 透传层的方法白名单（2026-12-02 复测订正）
 
-| 方法 | `/docker/services/{id}` | 说明 |
-|---|---|---|
-| `GET` | ✅ 转发 | 正常 |
-| `DELETE` | ✅ **转发并真实执行** | 会真删服务 |
-| `PUT` / `POST` / `PATCH` | ❌ `404 page not found` | 代理层没有路由 |
+| 方法 | `/services/{id}` | `/services/{id}/update` | 说明 |
+|---|---|---|---|
+| `GET` | ✅ | — | 正常 |
+| `DELETE` | ✅ **真实执行** | — | 会真删服务 |
+| **`POST`** | ❌ | ✅ **转发并真实执行** | 改服务 / 建网络 / 建卷都靠它 |
+| `PUT` | ❌ `404 page not found` | ❌ | **Docker 引擎没有 PUT 语义**，不是代理拦的 |
+| `PATCH` | ❌ `404 page not found` | ❌ | 同上 |
 
-**判别法**：`404 page not found` 是**裸文本**（代理无此路由）；`{"message":"service xxx not found"}` 是 Docker 引擎的真实响应。
+**判别法**：`404 page not found` 是**裸文本**（该路由不存在）；`{"message":"…"}` 是 Docker 引擎的真实响应——
+看到 JSON 报错说明**路由通了**，只是参数不对（如 `400 mismatched Runtime and *Spec fields`）。
 
-**结论：服务级更新/扩缩容不能走透传层**，只有三条路：
-1. **栈更新**（`PUT /api/stacks/{id}?endpointId=N`）——改 compose 重新部署整栈，可审计、可回滚 ✅ 推荐
-2. SSH 到节点 `docker service update`——精确改单服务，不重排其他服务
-3. Portainer Web UI 的 Stack Editor
+**结论**：改单个服务走 `POST /services/{id}/update?version=N`（CLI：`svc edit`，整体回填 Spec，
+`version` 是乐观锁）；改多个服务或要同步 compose 走 `PUT /api/stacks/{id}?endpointId=N`（CLI：`stacks update`）。
 
 ## 3. 三类 404 与主要错误形态
 
@@ -98,7 +99,7 @@ JWT 默认 8 小时有效。CLI 进程内缓存，不落盘。
 | `RepullImageAndRedeploy` | bool | **2.36 起用它**：强制重新拉镜像再部署 |
 | `PullImage` | bool | **已废弃**（2.36），别再用 |
 
-## 5. Docker 透传端点（只读）
+## 5. Docker 透传端点（查询 + 常用写）
 
 | 路径（前缀 `/api/endpoints/{id}/docker/`） | 返回 | 备注 |
 |---|---|---|
@@ -114,6 +115,9 @@ JWT 默认 8 小时有效。CLI 进程内缓存，不落盘。
 | `networks` | 裸数组 | |
 | `volumes` | `{Volumes:[...]}` | **不是裸数组** |
 | `images/json` | 裸数组 | `Size` 字节、`RepoTags` 可能空 |
+| **`POST services/{id}/update?version=N`** | `{ID,Version}` | **改单服务**：body 为完整 Spec（Name/Labels/TaskTemplate/Mode/EndpointSpec…），`version` 为乐观锁 |
+| **`POST networks/create`** | `{Id}` | body `{Name, Driver, Attachable, IPAM}` |
+| **`POST volumes/create`** | Volume 对象 | body `{Name, Driver, Labels, DriverOpts}` |
 
 ### 字段位置（写代码照这个取）
 

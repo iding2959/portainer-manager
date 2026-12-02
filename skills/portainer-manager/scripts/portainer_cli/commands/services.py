@@ -1,8 +1,8 @@
 """services：Swarm 服务视图（只读 + 经栈回写的扩缩容）。
 
 ⚠️ 关键限制：Portainer 的 Docker 代理层**不放行 PUT/POST**（`404 page not found`），
-只有 GET 与 DELETE 通。所以「扩缩容/改镜像」不能直接 PUT 服务，必须改栈文件后
-重新部署（`stacks update`）。本模块的 scale/restart 都走这条路。
+所以「扩缩容」走改栈文件重新部署（`stacks update`，本模块的 scale 就是这么做的），
+而「改单服务的环境变量/挂载/镜像」走 `POST /services/{id}/update`（命令在 svc.py，即 `svc edit`）。
 
 只读部分（list/get/logs）直接用 Docker 代理，信息最真。
 """
@@ -286,41 +286,60 @@ def _service_block_indent(content: str) -> int:
     return 2
 
 
-def logs_service(cfg: Config, args: Any) -> int:
-    """服务日志：Portainer 代理不提供 logs 端点，改为按服务的任务找容器再取日志。
+def strip_docker_frames(raw: bytes) -> str:
+    """剥掉 Docker 流复用帧头（每 chunk 8 字节：stream | 000 | 4 字节长度）。
 
-    ⚠️ 多节点限制（2026-11-19 在 3 节点集群实测）：`/api/endpoints/{id}/docker/containers/...`
-    只能访问 **agent 所在节点** 上的容器。任务调度到别的节点时，容器 id 在本地列表里查得到，
-    但取日志会得到 `404 No such container`。此时必须到该节点上去取（SSH 或直连该节点 agent）。
+    不处理就是一串前导乱码（\x01\x00\x00\x00\x00\x00\x01\x26{...}）。
+    结构不对（非 TTY 之外的容器、或端口返回纯文本）时原样解码，宁可多显示不要丢内容。
     """
-    service = resolve_service(cfg, args.service)
+    out = bytearray()
+    index = 0
+    size = len(raw)
+    while index + 8 <= size:
+        if raw[index] not in (0, 1, 2):
+            out.extend(raw[index:])
+            break
+        length = int.from_bytes(raw[index + 4:index + 8], "big")
+        body_start = index + 8
+        if length == 0 or body_start + length > size:
+            # 尾部截断（tail 正好切在帧中间）：把剩下的原样吐出来
+            out.extend(raw[body_start:])
+            break
+        out.extend(raw[body_start:body_start + length])
+        index = body_start + length
+    else:
+        if index < size:
+            out.extend(raw[index:])
+    return out.decode("utf-8", errors="replace")
+
+
+def _service_containers(cfg: Config, service: Dict[str, Any]) -> List[Dict[str, Any]]:
+    path = f"/api/endpoints/{cfg.endpoint_id}/docker/containers/json"
+    containers = as_list(docker_get(cfg, "containers/json?all=1"), path)
     service_id = service.get("ID") or ""
-    containers_path = f"/api/endpoints/{cfg.endpoint_id}/docker/containers/json"
-    containers = as_list(get_json(cfg, containers_path + "?all=1"), containers_path)
     matched = [
         item
         for item in containers
         if (item.get("Labels") or {}).get("com.docker.swarm.service.id") == service_id
     ]
-    if not matched:
-        raise UsageError(f"服务 '{service['Spec']['Name']}' 当前没有容器（副本可能为 0）")
+    # 新任务在前：同一服务重建后旧容器还在列表里，取错会看到旧日志
     matched.sort(key=lambda item: item.get("Created") or 0, reverse=True)
-    container = matched[0]
-    container_id = container.get("Id")
+    return matched
 
-    node_name = _node_hostname(container, cfg)
+
+def _fetch_logs(cfg: Config, container: Dict[str, Any], args: Any, node_name: str) -> str:
+    container_id = container.get("Id")
+    query = f"containers/{container_id}/logs?stdout=1&stderr=1&tail={args.tail}"
+    if getattr(args, "timestamps", False):
+        query += "&timestamps=1"
+    else:
+        query += "&timestamps=false"
+    if getattr(args, "since", None):
+        query += f"&since={args.since}"
+    if getattr(args, "until", None):
+        query += f"&until={args.until}"
     try:
-        logs = require_ok(
-            request(
-                cfg,
-                "GET",
-                docker_path(
-                    cfg,
-                    f"containers/{container_id}/logs?stdout=1&stderr=1&tail={args.tail}"
-                    "&timestamps=false",
-                ),
-            )
-        ).text
+        response = require_ok(request(cfg, "GET", docker_path(cfg, query)))
     except ApiError as exc:
         if "No such container" in str(exc):
             raise UsageError(
@@ -331,7 +350,48 @@ def logs_service(cfg: Config, args: Any) -> int:
                 "或改为直连该节点的 agent。"
             ) from exc
         raise
-    print(logs, end="" if logs.endswith("\n") else "\n")
+    return strip_docker_frames(response.body)
+
+
+def logs_service(cfg: Config, args: Any) -> int:
+    """服务日志：按服务找容器再取日志（Docker 代理没有 /services/{id}/logs 的 GET 语义）。
+
+    多节点限制：`/containers/...` 只能访问 agent 所在节点上的容器，跨节点取不到，
+    会给出「去哪个节点 SSH 跑 docker logs」的明确提示（见 pitfalls 第 23 条）。
+
+    `--stack` 时把该栈所有服务的日志都打出来，每段前加 `== 服务名 / 容器短 id ==` 分隔，
+    这是排障时最常用的一次性看全栈方式。
+    """
+    targets: List[Dict[str, Any]] = []
+    if getattr(args, "stack", None):
+        stack_services = [s for s in all_services(cfg) if stack_of(s) == args.stack]
+        if not stack_services:
+            raise UsageError(f"栈 '{args.stack}' 下没有服务")
+        targets = stack_services
+    else:
+        targets = [resolve_service(cfg, args.service)]
+
+    printed = 0
+    for service in targets:
+        name = (service.get("Spec") or {}).get("Name") or service.get("ID")
+        containers = _service_containers(cfg, service)
+        if not containers:
+            if args.stack:
+                print(f"== {name}：当前没有容器（副本 0 或任务未起来） ==")
+            else:
+                raise UsageError(f"服务 '{name}' 当前没有容器（副本可能为 0）")
+            continue
+        container = containers[0]
+        node_name = _node_hostname(container, cfg)
+        if args.stack:
+            print(f"== {name} / {str(container.get('Id'))[:12]} on {node_name} ==")
+        print(_fetch_logs(cfg, container, args, node_name).rstrip("\n"))
+        if args.stack:
+            print()
+        printed += 1
+
+    if printed == 0:
+        raise UsageError("没有取到任何容器日志")
     return EXIT_OK
 
 
@@ -348,6 +408,14 @@ def _node_hostname(container: Dict[str, Any], cfg: Config) -> str:
         if node.get("ID") == node_id:
             return (node.get("Description") or {}).get("Hostname") or node_id[:12]
     return node_id[:12]
+
+
+def _logs_dispatch(cfg: Config, args: Any) -> int:
+    if not args.stack and not args.service:
+        raise UsageError("services logs 需要指定服务，或用 --stack 看整栈")
+    if args.stack and args.service:
+        raise UsageError("services logs 的 service 与 --stack 只能二选一")
+    return logs_service(cfg, args)
 
 
 def register(subparsers: Any, common: Any) -> None:
@@ -370,7 +438,11 @@ def register(subparsers: Any, common: Any) -> None:
     scaler.add_argument("--yes", action="store_true", help="确认执行（危险操作必需）")
     scaler.set_defaults(func=scale_service)
 
-    logger = add_sub(sub, "logs", "查看服务日志（取最新任务容器）", common)
-    logger.add_argument("service", help="服务全名 / 栈内简称 / 栈:服务")
-    logger.add_argument("--tail", type=int, default=200, help="最近行数，默认 200")
-    logger.set_defaults(func=logs_service)
+    logger = add_sub(sub, "logs", "查看服务日志（最新任务容器；--stack 看整栈）", common)
+    logger.add_argument("service", nargs="?", help="服务全名 / 栈内简称 / 栈:服务（用 --stack 时可省）")
+    logger.add_argument("--stack", metavar="S", help="一次看整栈所有服务的日志（与 service 二选一）")
+    logger.add_argument("--tail", type=int, default=200, help="每个容器最近行数，默认 200")
+    logger.add_argument("--since", metavar="TS", help="起始时间：Unix 秒或 RFC3339，如 2026-12-02T10:00:00Z")
+    logger.add_argument("--until", metavar="TS", help="结束时间")
+    logger.add_argument("--timestamps", action="store_true", help="每行带时间戳（默认不带）")
+    logger.set_defaults(func=_logs_dispatch)

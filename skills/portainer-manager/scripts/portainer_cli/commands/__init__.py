@@ -15,6 +15,7 @@ __all__ = [
     "resources",
     "services",
     "stacks",
+    "svc",
     "tasks",
     "users",
     "volumes",

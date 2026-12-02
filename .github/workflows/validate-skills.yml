@@ -79,6 +79,41 @@ jobs:
           python3 skills/portainer-manager/scripts/portainer.py --help > /dev/null
           echo "cli OK"
 
+      # compose 行级编辑器必须能正确处理两种缩进、list/map 两种风格，且不误伤顶层块
+      - name: 校验 compose 编辑器
+        run: |
+          python3 - <<'PY'
+          import sys, pathlib
+          sys.path.insert(0, "skills/portainer-manager/scripts")
+          from portainer_cli.compose import ComposeFile
+
+          src = """services:
+            svc2:
+              image: a
+              environment:
+                - A=1
+            svc4:
+              image: b
+              environment:
+                  K: v
+              volumes:
+                  - /h:/c
+          volumes:
+            top:
+          """
+          c = ComposeFile(src)
+          assert c.service_names() == ["svc2", "svc4"], c.service_names()
+          c.add_env("svc2", [("B", "2")])
+          c.add_env("svc4", [("N", "x")])
+          c.add_volume("svc4", "/h2:/c2:ro")
+          out = c.render()
+          assert "- B=2" in out, out
+          assert "N: x" in out, out
+          assert "- /h2:/c2:ro" in out, out
+          assert "volumes:\n  top:" in out, "顶层 volumes 被误伤"
+          print("compose editor OK")
+          PY
+
       # 密钥不能进仓库（Portainer 口令、JWT、API key）
       - name: 校验无明文密钥
         run: |

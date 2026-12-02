@@ -95,8 +95,8 @@ def _error_hint(status: int, response: Optional[Response] = None) -> str:
         return "（当前用户对该资源无权限：Portainer 按用户/团队/端点授权，不是 API 版本问题）"
     if status == 404 and response is not None and response.is_bare_404:
         return (
-            "（Portainer 无此路由。注意 Docker 代理层只放行 GET 与 DELETE，"
-            "PUT/POST/PATCH 一律返回 page not found——服务级更新请用 stacks update 或 docker service update）"
+            "（Portainer 无此路由。Docker 改服务只有 POST /services/{id}/update，"
+            "PUT/PATCH 本来就不存在——改单服务用 svc edit，改栈用 stacks update）"
         )
     if status == 405:
         return "（该路径不支持此方法）"

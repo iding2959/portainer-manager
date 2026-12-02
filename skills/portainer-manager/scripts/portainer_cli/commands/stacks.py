@@ -12,6 +12,7 @@ from typing import Any, List
 from .. import ApiError, EXIT_OK, UsageError, add_sub
 from ..config import Config
 from ..http import get_json, request, require_ok
+from ..compose import ComposeFile, parse_pairs
 from ..output import dump_json, print_table
 from ..resolve import all_stacks, resolve_stack
 
@@ -107,17 +108,45 @@ def update_stack(cfg: Config, args: Any) -> int:
         with open(args.file, "r", encoding="utf-8") as handle:
             content = handle.read()
         source = f"本地文件 {args.file}"
-    elif args.set_image:
-        parts = args.set_image.split("=", 1)
-        if len(parts) != 2 or not parts[0] or not parts[1]:
-            raise UsageError("--set-image 需要 SERVICE=IMAGE 形式，如 n8n=ghcr.io/x/y:tag")
-        service, image = parts
-        content, changed = _replace_image(content, service.strip(), image.strip())
-        if not changed:
-            raise UsageError(f"栈文件里没找到服务 '{service}' 的 image 行")
-        source = f"--set-image {service}={image}"
+    elif args.set_image or args.set_env or args.add_mount or args.add_label:
+        # 行级定点修改：只动目标服务的对应子键，其余内容（注释、其他服务）原样保留
+        editor = ComposeFile(content)
+        service = (args.service or "").strip()
+        if not service:
+            raise UsageError("--set-env / --add-mount / --add-label 需要配 --service 指定栈内服务名")
+        notes: List[str] = []
+        if args.set_image:
+            parts = args.set_image.split("=", 1)
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                raise UsageError("--set-image 需要 服务=镜像 形式，如 api=ghcr.io/x/y:tag")
+            target, image = parts[0].strip(), parts[1].strip()
+            if target and target != service:
+                raise UsageError(
+                    f"--service 是 '{service}'，但 --set-image 给的是 '{target}'；"
+                    "要么去掉服务前缀只写镜像，要么两者保持一致"
+                )
+            replacement, changed = _replace_image(content, service, image)
+            if not changed:
+                raise UsageError(f"栈文件里没找到服务 '{service}' 的 image 行")
+            content = replacement
+            editor = ComposeFile(content)
+            notes.append(f"image -> {image}")
+        if args.set_env:
+            for name in editor.add_env(service, parse_pairs(args.set_env, "--set-env")):
+                notes.append(f"env {name}")
+        if args.add_mount:
+            for item in args.add_mount:
+                editor.add_volume(service, item)
+                notes.append(f"mount {item}")
+        if args.add_label:
+            for name in editor.add_label(service, parse_pairs(args.add_label, "--add-label")):
+                notes.append(f"label {name}")
+        content = editor.render()
+        source = f"--service {service} " + "、".join(notes)
     else:
-        raise UsageError("update 需要 --file 或 --set-image 指定新内容")
+        raise UsageError(
+            "update 需要 --file，或 --service 配 --set-image/--set-env/--add-mount/--add-label 之一"
+        )
 
     if not args.yes and not args.dry_run:
         raise UsageError(
@@ -351,7 +380,17 @@ def register(subparsers: Any, common: Any) -> None:
     updater = add_sub(sub, "update", "改栈文件并重新部署（需 --yes）", common)
     updater.add_argument("stack", help="栈 id 或名称")
     updater.add_argument("--file", metavar="PATH", help="用本地文件整体替换栈内容")
-    updater.add_argument("--set-image", metavar="SERVICE=IMAGE", help="只改某服务的镜像")
+    updater.add_argument(
+        "--service", metavar="S",
+        help="--set-env/--add-mount/--add-label 要改的栈内服务名（--set-image 可省略）",
+    )
+    updater.add_argument("--set-image", metavar="[SERVICE=]IMAGE", help="只改某服务的镜像")
+    updater.add_argument("--set-env", action="append", metavar="K=V", help="给 --service 加/改环境变量，可重复")
+    updater.add_argument(
+        "--add-mount", action="append", metavar="SRC:DST[:ro]",
+        help="给 --service 加挂载（宿主绝对路径或卷名 : 容器内绝对路径），可重复",
+    )
+    updater.add_argument("--add-label", action="append", metavar="K=V", help="给 --service 加容器标签，可重复")
     updater.add_argument("--prune", action="store_true", help="删除 compose 里不再定义的服务")
     updater.add_argument(
         "--repull", action="store_true",

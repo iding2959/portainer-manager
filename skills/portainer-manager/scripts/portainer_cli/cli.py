@@ -19,6 +19,7 @@ from .commands import (
     resources,
     services,
     stacks,
+    svc,
     tasks,
     users,
     volumes,
@@ -46,6 +47,7 @@ COMMAND_MODULES = (
     resources,
     users,
     registries,
+    svc,
     raw,
 )
 
