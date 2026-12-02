@@ -55,6 +55,11 @@ export PORTAINER_ENDPOINT_ID=1                       # 环境 id，Docker 透传
 
 优先级：命令行参数 > 环境变量 > 配置文件 > 默认值。也可用 `--token` / `$PORTAINER_TOKEN` 直接给 JWT。
 
+**JWT 已默认落盘复用**（`~/.portainer/token-cache.json`，0600，按实例+账号分槽、按 `exp` 提前
+10 分钟判过期）：CLI 一条命令一个进程，不缓存就会每条都登录，几十条后撞上 Portainer 的登录限流
+（`403 Access denied`，且要等很久）。401 时 CLI 会自动作废缓存、重登并重试一次。
+不想在磁盘留 token 就加 `--token-cache off`（代价是每条命令都登录，别在批量脚本里这么用）。
+
 ## 快速开始
 
 ```bash

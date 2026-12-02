@@ -9,6 +9,10 @@ export H="Authorization: Bearer $JWT"
 ```
 
 > 密码只从环境变量来，别写进脚本或历史文件（`history` 会留痕，用 `read -s` 或环境变量）。
+>
+> ⚠️ **整段脚本只登录一次**：Portainer 对连续登录限流，每次 curl 前重登会在十几次后拿到
+> `403 Access denied`，而且要等很久才恢复。上面的写法是登录一次后复用 `$JWT`——
+> 别把登录那两行塞进循环或函数里。CLI 侧同理，默认已把 JWT 落盘复用（见 SKILL.md 3.1）。
 
 ## 1. 基础探针
 

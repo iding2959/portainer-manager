@@ -8,15 +8,19 @@
     {"message":"service xxx not found"}  → 路由在，Docker 引擎没有这个资源
 """
 
+import base64
+import binascii
 import dataclasses
 import json
+import os
 import ssl
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import ApiError, UsageError
-from .config import Config
+from .config import TOKEN_EXPIRY_MARGIN, Config
 
 
 BODY_SNIPPET = 500
@@ -103,20 +107,113 @@ def _error_hint(status: int, response: Optional[Response] = None) -> str:
 
 _SESSION_CACHE: Dict[Tuple[str, str], str] = {}
 
+# 401 重试只做一次：拿新 JWT 再打一次，还 401 说明不是 token 的问题
+_RETRY_STATUSES = (401,)
+
+
+def _cache_key(cfg: Config) -> Tuple[str, str]:
+    """同一实例 + 同一账号 = 同一个 JWT 缓存槽；换账号不能复用别人的 token。"""
+    return (cfg.base_url, cfg.username or "")
+
+
+def _read_token_cache(cfg: Config) -> Optional[str]:
+    """读落盘 JWT；实例/账号不匹配、已过期（含提前量）、结构不对都当没有。"""
+    if not cfg.token_cache:
+        return None
+    try:
+        with open(cfg.token_cache, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    entries = data.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    entry = entries.get("%s|%s" % _cache_key(cfg))
+    if not isinstance(entry, dict):
+        return None
+    token = entry.get("jwt")
+    expires_at = entry.get("expires_at")
+    if not isinstance(token, str) or not token:
+        return None
+    if isinstance(expires_at, (int, float)) and time.time() >= expires_at - TOKEN_EXPIRY_MARGIN:
+        return None
+    return token
+
+
+def _write_token_cache(cfg: Config, token: str) -> None:
+    """把 JWT 写进缓存文件。失败不算错——缓存是优化，不是依赖。"""
+    if not cfg.token_cache:
+        return
+    path = cfg.token_cache
+    expires_at = _jwt_expiry(token) or int(time.time() + 8 * 3600)
+    try:
+        os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+        entries: Dict[str, Any] = {}
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                existing = json.load(handle)
+            if isinstance(existing, dict) and isinstance(existing.get("entries"), dict):
+                entries = existing["entries"]
+        except (FileNotFoundError, OSError, ValueError):
+            entries = {}
+        entries["%s|%s" % _cache_key(cfg)] = {
+            "jwt": token,
+            "expires_at": expires_at,
+            "saved_at": int(time.time()),
+        }
+        tmp_path = path + ".tmp"
+        # 先 0600 建文件再写：避免 create 用 umask 默认权限出现短暂可读窗口
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"entries": entries}, handle)
+        os.replace(tmp_path, path)
+    except OSError:
+        return
+    finally:
+        # os.open 用 0600 建的文件若已存在则不改权限，这里兜底收紧一次
+        if os.path.exists(path):
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+
+
+def _jwt_expiry(token: str) -> Optional[int]:
+    """只在本地解 base64 读 exp，不验签（验签是服务端的事）。读不出来就当没有。"""
+    parts = token.split(".")
+    if len(parts) < 2:
+        return None
+    payload = parts[1]
+    padding = "=" * (-len(payload) % 4)
+    try:
+        data = json.loads(base64.urlsafe_b64decode(payload + padding).decode("utf-8", "replace"))
+    except (ValueError, TypeError, binascii.Error):
+        return None
+    exp = data.get("exp") if isinstance(data, dict) else None
+    return int(exp) if isinstance(exp, (int, float)) else None
+
 
 def login_token(cfg: Config) -> str:
     """用账号密码换 JWT。
 
-    Portainer 的 JWT 默认 8 小时有效，进程内缓存一次即可；不落盘，
-    避免把长期凭据写进磁盘。
+    ⚠️ 别在这里加更多重试：Portainer 对连续登录限流，几秒内登录几次就 403，
+    而且 403 会持续几分钟。所以三级缓存（显式 --token > 落盘缓存 > 重新登录），
+    落盘缓存让「一命令一进程」的批量场景只登录一次。
     """
     if not cfg.username or not cfg.password:
         raise UsageError(
             "缺少账号密码：用 --username/--password 或 $PORTAINER_USERNAME/$PORTAINER_PASSWORD"
         )
-    key = (cfg.base_url, cfg.username)
+    key = _cache_key(cfg)
     cached = _SESSION_CACHE.get(key)
     if cached:
+        return cached
+
+    cached = _read_token_cache(cfg)
+    if cached:
+        _SESSION_CACHE[key] = cached
         return cached
 
     payload = json.dumps({"Username": cfg.username, "Password": cfg.password}).encode("utf-8")
@@ -157,6 +254,7 @@ def login_token(cfg: Config) -> str:
     if not token:
         raise ApiError("POST /api/auth -> 响应里没有 jwt 字段")
     _SESSION_CACHE[key] = token
+    _write_token_cache(cfg, token)
     return token
 
 
@@ -183,33 +281,66 @@ def request(
     body = raw_body.encode("utf-8") if raw_body is not None else (
         json.dumps(data).encode("utf-8") if data is not None else None
     )
-    request_obj = urllib.request.Request(cfg.base_url + path, data=body, method=method.upper())
-    request_obj.add_header("Accept", "application/json")
-    if body is not None:
-        request_obj.add_header("Content-Type", "application/json")
-    for name, value in auth_headers(cfg).items():
-        request_obj.add_header(name, value)
-
     method_name = method.upper()
-    try:
-        with _opener(cfg.insecure, follow_redirects).open(
-            request_obj, timeout=timeout_override or cfg.timeout
-        ) as raw:
-            status = getattr(raw, "status", None) or getattr(raw, "code", 0)
-            headers = dict(raw.headers.items())
-            payload = raw.read()
-    except urllib.error.HTTPError as exc:
-        status = exc.code
-        headers = dict(exc.headers.items()) if exc.headers else {}
+
+    def send(headers: Dict[str, str]) -> Response:
+        request_obj = urllib.request.Request(cfg.base_url + path, data=body, method=method_name)
+        request_obj.add_header("Accept", "application/json")
+        if body is not None:
+            request_obj.add_header("Content-Type", "application/json")
+        for header_name, header_value in headers.items():
+            request_obj.add_header(header_name, header_value)
         try:
-            payload = exc.read()
-        except OSError:
-            payload = b""
-    except urllib.error.URLError as exc:
-        raise ApiError(f"{method_name} {path} -> 网络错误: {exc.reason}") from exc
-    except OSError as exc:
-        raise ApiError(f"{method_name} {path} -> 网络错误: {exc}") from exc
-    return Response(method_name, path, status, headers, payload)
+            with _opener(cfg.insecure, follow_redirects).open(
+                request_obj, timeout=timeout_override or cfg.timeout
+            ) as raw:
+                status = getattr(raw, "status", None) or getattr(raw, "code", 0)
+                resp_headers = dict(raw.headers.items())
+                payload = raw.read()
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            resp_headers = dict(exc.headers.items()) if exc.headers else {}
+            try:
+                payload = exc.read()
+            except OSError:
+                payload = b""
+        except urllib.error.URLError as exc:
+            raise ApiError(f"{method_name} {path} -> 网络错误: {exc.reason}") from exc
+        except OSError as exc:
+            raise ApiError(f"{method_name} {path} -> 网络错误: {exc}") from exc
+        return Response(method_name, path, status, resp_headers, payload)
+
+    headers = auth_headers(cfg)
+    response = send(headers)
+    if response.status not in _RETRY_STATUSES or cfg.token:
+        return response
+
+    # 落盘/内存里的 JWT 失效了：作废缓存、重新登录，只重试一次。
+    # 显式 --token 不重试——那是调用方自己给的凭据，静默换掉会让问题更难查。
+    cache_key = _cache_key(cfg)
+    _SESSION_CACHE.pop(cache_key, None)
+    _drop_token_cache(cfg)
+    response = send(auth_headers(cfg))
+    return response
+
+
+def _drop_token_cache(cfg: Config) -> None:
+    """删掉本实例+账号那条缓存；其他实例的条目保留。"""
+    if not cfg.token_cache:
+        return
+    try:
+        with open(cfg.token_cache, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (FileNotFoundError, OSError, ValueError):
+        return
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, dict) or not entries.pop("%s|%s" % _cache_key(cfg), None):
+        return
+    try:
+        with open(cfg.token_cache, "w", encoding="utf-8") as handle:
+            json.dump({"entries": entries}, handle)
+    except OSError:
+        return
 
 
 def require_ok(response: Response) -> Response:

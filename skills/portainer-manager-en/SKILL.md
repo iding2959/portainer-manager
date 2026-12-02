@@ -79,6 +79,30 @@ Putting the same JWT in `X-API-KEY` yields `401 {"message":"Invalid JWT token"}`
 
 Wrong credentials return **422**, not 401.
 
+### 2.1 JWT cache — one command is one process, stop logging in per call (on by default)
+
+The CLI is a short-lived process: **without a cache every command does its own `POST /api/auth`**.
+A dozen calls is enough to hit Portainer's login rate limit (`403 Access denied`), which then persists
+for minutes. This is a measured pitfall, not a theory.
+
+| Order | Source | Notes |
+|---|---|---|
+| 1 | `--token` / `$PORTAINER_TOKEN` | Explicit credential; **never cached, never re-derived from username/password** |
+| 2 | In-process cache | One login per process |
+| 3 | **On-disk cache** `~/.portainer/token-cache.json` (0600) | Keyed by base_url + username; expiry read from the JWT `exp` with a **10-minute margin** |
+| 4 | Fresh `POST /api/auth` | The only step that touches the login endpoint; written back to the cache on success |
+
+On any **401** the CLI drops that cache entry, logs in again and **retries once**; a second 401 is
+reported. An explicit `--token` is not retried — silently swapping the caller's credential would
+hide the real problem.
+
+```bash
+python3 scripts/portainer.py --token-cache off health   # keep no token on disk (shared box / CI)
+```
+
+The cache holds **JWTs only, never passwords**; passwords still come from args / env / config file.
+Multiple instances can share one cache file without overwriting each other's entries.
+
 ## 3. Command reference
 
 ### 3.1 Read-only views
@@ -324,7 +348,7 @@ variant first: it tells you exactly which services to update.
 1. **Never probe HTTP methods against a real resource id.** Sending `DELETE` to a real service id really deletes it (this happened while authoring this skill). Probe read-only with `GET`. "It returned 404, so it is safe" is wrong — 404 only means that id does not exist.
 2. **The Docker proxy forwards GET and DELETE only.** `PUT`/`POST`/`PATCH` return a bare `404 page not found`.
 3. **A JWT in `X-API-KEY` yields 401.** Use `Authorization: Bearer`.
-4. **Login failures come in three shapes**: wrong credentials → **422**; repeated logins hitting the rate limit → **403** (an existing JWT still works, so credentials are fine — wait, or reuse it via `--token`); expired JWT → 401.
+4. **Login failures come in three shapes**: wrong credentials → **422**; repeated logins hitting the rate limit → **403** (an existing JWT still works, so credentials are fine — wait, or reuse it via `--token`); expired JWT → 401. The root cause is "one login per command"; the CLI now caches the JWT on disk by default (§2.1), so do not add `--token-cache off` to batch scripts.
 5. **Portainer does not serve OpenAPI at runtime**: `/api/openapi.json`, `/api/docs`, `/api/swagger.json` are all 404. Fetch `https://api-docs.portainer.io/versions/ce/<ver>/openapi.yaml` (an index; per-tag files are needed for full definitions).
 6. **`docker service create` loses the container-level stack label** unless `--container-label` is used. The service still runs, but stack-based container filtering misses it.
 7. **Container logs contain Docker stream multiplexing frames**; strip NULs with `tr -d '\000'`.

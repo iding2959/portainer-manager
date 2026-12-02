@@ -104,9 +104,35 @@ n8n  n8n   replicated  1/1        5678->5678  ghcr.io/deluxebear/n8n:2.36.9-chs 
 |---|---|
 | `--endpoint-id N` | 环境 id，**所有 Docker 透传都用它**；默认 1 |
 | `--config PATH` | 自定义配置文件 |
+| `--token-cache PATH\|off` | JWT 落盘缓存，默认 `~/.portainer/token-cache.json`；`off` 关闭（见 3.1） |
 | `--json` | 输出原始 JSON（可 `| jq`） |
 | `--timeout SECONDS` | 单请求超时，默认 30 |
 | `--insecure` | 关闭 TLS 校验，仅用于自签证书的 9443 |
+
+### 3.1 JWT 缓存：一条命令一个进程，别每条都登录（默认已开启）
+
+CLI 是短命进程，**没有缓存时每条命令都要 `POST /api/auth`**。批量跑十来条就会撞上
+Portainer 的登录限流（`403 Access denied`），且要等几分钟才恢复——这是踩过的真实坑。
+
+现在的行为：
+
+| 顺序 | 来源 | 说明 |
+|---|---|---|
+| 1 | `--token` / `$PORTAINER_TOKEN` | 显式给的凭据，**不缓存、不自动换成账号密码** |
+| 2 | 内存缓存 | 同进程内只登录一次 |
+| 3 | **落盘缓存** `~/.portainer/token-cache.json`（0600） | 同实例 + 同账号复用；按 JWT 的 `exp` 提前 **10 分钟**判过期 |
+| 4 | 重新登录 `POST /api/auth` | 只在这一步才会打登录端点，成功后写回缓存 |
+
+另外：任一请求拿到 **401**（JWT 被服务端作废/过期），CLI 会作废该条缓存、重新登录并**重试一次**；
+再 401 才报错。显式 `--token` 不走这个重试（那是调用方自己的凭据，静默替换会让问题更难查）。
+
+```bash
+python3 scripts/portainer.py --token-cache off health   # 不想在磁盘留 token（共享机/CI）
+PORTAINER_TOKEN_CACHE=/dev/null ...
+```
+
+缓存是「按 `base_url + username` 分槽」的，多个实例共用一个文件互不覆盖；
+换账号不会误用别人的 token。**缓存只装 JWT，不装口令**——口令仍只来自参数/环境变量/配置文件。
 
 **鉴权铁律（实测）**：JWT 必须放 `Authorization: Bearer <jwt>`。把同一个 JWT 放 `X-API-KEY`
 会得到 `401 {"message":"Invalid JWT token"}`——`X-API-KEY` 是 API key 专用（官方 spec 的
@@ -357,7 +383,7 @@ python3 scripts/portainer.py registries delete harbor --yes
 1. **【纪律】不要拿真实资源 id 做「方法探测」。** 对真实服务 id 发 `DELETE` 会真删服务（本 skill 编写时就因此误删过一个生产服务）。只读探测只用 `GET`；写操作先有明确意图并取得人类确认。「返回 404 所以安全」是错的——404 只说明该 id 不存在。
 2. **Docker 透传层只放行 GET 与 DELETE**，`PUT`/`POST`/`PATCH` 一律 `404 page not found`（裸文本）。服务级更新必须走栈更新或 SSH。
 3. **JWT 放 `X-API-KEY` 会 401。** 必须 `Authorization: Bearer`；`X-API-KEY` 是 API key 专用。
-4. **登录失败有三种响应**：账号密码错误 → **422**；**连续登录触发限流 → 403**（此时旧 JWT 仍有效，别以为凭据坏了，等几分钟或改用 `--token`）；JWT 失效 → 401。
+4. **登录失败有三种响应**：账号密码错误 → **422**；**连续登录触发限流 → 403**（此时旧 JWT 仍有效，别以为凭据坏了，等几分钟或改用 `--token`）；JWT 失效 → 401。**根因是「一条命令一次登录」，CLI 已默认把 JWT 落盘复用（见 3.1），别加 `--token-cache off` 去测批量脚本。**
 5. **Portainer 运行时不自带 OpenAPI**：`/api/openapi.json`、`/api/docs`、`/api/swagger.json` 全 404。规格去 `https://api-docs.portainer.io/versions/ce/<ver>/openapi.yaml` 取（是索引，还要再下对应 tag 文件）。
 6. **`docker service create` 重建服务时容器级 stack 标签会丢**：只给服务级 `--label` 不够，容器需要 `--container-label`。丢了会让 `containers list --stack` 漏掉该服务，但服务本身照常运行。
 7. **容器日志混有 Docker 流复用帧头**，直接打印会有前导乱码；要干净文本用 `tr -d '\000'`。

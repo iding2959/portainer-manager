@@ -23,7 +23,13 @@ from .commands import (
     users,
     volumes,
 )
-from .config import DEFAULT_BASE_URL, DEFAULT_CONFIG_PATH, DEFAULT_ENDPOINT_ID, DEFAULT_TIMEOUT
+from .config import (
+    DEFAULT_BASE_URL,
+    DEFAULT_CONFIG_PATH,
+    DEFAULT_ENDPOINT_ID,
+    DEFAULT_TIMEOUT,
+    DEFAULT_TOKEN_CACHE_PATH,
+)
 
 
 COMMAND_MODULES = (
@@ -102,6 +108,15 @@ def build_common_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=argparse.SUPPRESS,
         help="关闭 TLS 证书校验（自签证书的 9443）",
+    )
+    common.add_argument(
+        "--token-cache",
+        metavar="PATH",
+        default=argparse.SUPPRESS,
+        help=(
+            f"JWT 落盘缓存路径，默认 {DEFAULT_TOKEN_CACHE_PATH}；"
+            "给 off 关闭（关闭后每个命令都要登录，容易触发 403 限流）"
+        ),
     )
     return common
 

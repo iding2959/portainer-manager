@@ -16,6 +16,11 @@ DEFAULT_BASE_URL = "https://127.0.0.1:9443"
 DEFAULT_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".portainer", "config.json")
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_ENDPOINT_ID = 1
+# JWT 落盘缓存：CLI 是一命令一进程，不落盘就每次都要 POST /api/auth，
+# 连续调几十条就会撞上 Portainer 的登录限流（403）。目录 0700、文件 0600。
+DEFAULT_TOKEN_CACHE_PATH = os.path.join(os.path.expanduser("~"), ".portainer", "token-cache.json")
+# 提前 10 分钟判过期：避免请求刚发出去 JWT 就失效，导致 401 重试窗口太窄
+TOKEN_EXPIRY_MARGIN = 600
 
 
 @dataclasses.dataclass(frozen=True)
@@ -27,6 +32,7 @@ class Config:
     timeout: float
     insecure: bool
     endpoint_id: int
+    token_cache: Optional[str] = DEFAULT_TOKEN_CACHE_PATH
 
 
 def load_config_file(path: str, explicit: bool) -> Dict[str, Any]:
@@ -124,4 +130,27 @@ def resolve_config(args: argparse.Namespace) -> Config:
         timeout=float(timeout),
         insecure=bool(getattr(args, "insecure", False)),
         endpoint_id=endpoint_id,
+        token_cache=resolve_token_cache(args, file_values),
     )
+
+
+def resolve_token_cache(args: argparse.Namespace, file_values: Dict[str, Any]) -> Optional[str]:
+    """JWT 缓存文件路径；显式给 "off"/"none"/"" 可关闭落盘。
+
+    优先级：--token-cache > $PORTAINER_TOKEN_CACHE > 配置文件 token_cache > 默认路径。
+    关闭落盘的唯一理由是不想让 token 留在磁盘上（如共享机器、CI），
+    代价是每个命令都要登录一次，容易撞限流。
+    """
+    explicit = getattr(args, "token_cache", None)
+    if explicit is None:
+        explicit = os.environ.get("PORTAINER_TOKEN_CACHE")
+    if explicit is None:
+        explicit = file_values.get("token_cache")
+    if isinstance(explicit, bool):
+        return DEFAULT_TOKEN_CACHE_PATH if explicit else None
+    if isinstance(explicit, str):
+        value = explicit.strip()
+        if not value or value.lower() in ("off", "none", "false", "0"):
+            return None
+        return os.path.expanduser(value)
+    return DEFAULT_TOKEN_CACHE_PATH
