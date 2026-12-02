@@ -11,8 +11,8 @@ Portainer CE 管理 Docker Swarm 服务的 Agent Skill（**CE 2.39.4 实测沉�
 
 Portainer 的 Web UI 够用，但 Agent 需要的是**可脚本化、可断言、可回读**的操作面：
 
-- **Docker 透传层只放行 GET 与 DELETE**，`PUT`/`POST`/`PATCH` 全部 `404 page not found` ——
-  所以「扩缩容 / 改镜像」根本不能直接 PUT 服务，必须改栈文件重新部署。这个限制在 UI 上完全看不出来
+- **Docker 改服务只有 `POST /services/{id}/update?version=N`**，没有 `PUT /services/{id}` ——
+  写错方法得到 `404 page not found`，很容易误判成「代理层不放行 POST」。直连改单服务用 `svc edit`，改多个服务才走栈
 - **JWT 放 `X-API-KEY` 会 401**：官方 spec 把 `ApiKeyAuth`（`X-API-KEY`）和 `jwt`（`Authorization`）
   声明成两套方案，混用就废
 - **运行时不自带 OpenAPI**：`/api/openapi.json`、`/api/docs`、`/api/swagger.json` 全 404
@@ -105,6 +105,22 @@ python3 skills/portainer-manager/scripts/portainer.py --json nodes list \
 ## 常用操作
 
 ```bash
+# 只改一个服务：加环境变量 / 挂载 / 换镜像（仅重排这个服务，不动其他服务）
+python3 skills/portainer-manager/scripts/portainer.py \
+  svc edit cyber-security:api --set-env LOG_LEVEL=debug --add-mount /data/app:/app/data:ro --dry-run
+python3 skills/portainer-manager/scripts/portainer.py \
+  svc edit cyber-security:api --set-env LOG_LEVEL=debug --add-mount /data/app:/app/data:ro --yes
+python3 skills/portainer-manager/scripts/portainer.py svc edit cyber-security:api --unset-env OLD_VAR --yes
+
+# 要让栈文件一起变（栈是唯一真相时用这个）
+python3 skills/portainer-manager/scripts/portainer.py \
+  stacks update cyber-security --service api --set-env LOG_LEVEL=debug --yes
+
+# 看日志：单个服务 / 整栈一次看全（已剥 Docker 帧头，不再是乱码）
+python3 skills/portainer-manager/scripts/portainer.py services logs cyber-security:api --tail 100
+python3 skills/portainer-manager/scripts/portainer.py services logs --stack cyber-security --tail 50
+python3 skills/portainer-manager/scripts/portainer.py services logs cyber-security:api --since 2026-12-02T10:00:00Z --timestamps
+
 # 改某服务的镜像并重新部署（先 dry-run 看完整 compose）
 python3 skills/portainer-manager/scripts/portainer.py \
   stacks update n8n --set-image n8n=ghcr.io/deluxebear/n8n:2.37.0 --dry-run
@@ -120,7 +136,6 @@ python3 skills/portainer-manager/scripts/portainer.py stacks start n8n --yes
 
 # 排障：失败任务 + 日志
 python3 skills/portainer-manager/scripts/portainer.py tasks list --service n8n --all
-python3 skills/portainer-manager/scripts/portainer.py services logs n8n --tail 100
 
 # 逃生口：任意端点
 python3 skills/portainer-manager/scripts/portainer.py raw GET /api/stacks/name/n8n
@@ -132,7 +147,8 @@ python3 skills/portainer-manager/scripts/portainer.py raw GET /api/stacks/name/n
 |---|---|
 | `health` / `ping` | 三合一探针 / 只查 Portainer |
 | `stacks list/get/file/update/create/start/stop/delete` | 栈全生命周期（写操作需 `--yes`） |
-| `services list/get/logs/scale` | 服务视图；scale 走栈重新部署 |
+| `services list/get/logs/scale` | 服务视图；`logs --stack` 一次看整栈；scale 走栈重新部署 |
+| `svc edit` | **改单个服务**：`--set-env/--unset-env/--set-image/--add-mount/--remove-mount/--add-label/--limit-cpus/--limit-memory` |
 | `nodes list/get` | Swarm 节点 |
 | `tasks list` | 任务（默认隐藏 shutdown 历史，`--all` 看全部） |
 | `containers list` | 容器（含栈归属、健康状态） |
@@ -150,7 +166,7 @@ python3 skills/portainer-manager/scripts/portainer.py raw GET /api/stacks/name/n
 ## 实测踩到的坑（详见 `skills/portainer-manager/SKILL.md`）
 
 0. **【纪律】不要拿真实资源 id 做「方法探测」**：对真实服务 id 发 `DELETE` 会真删服务。只读探测只用 `GET`；「返回 404 所以安全」是错的
-1. **Docker 透传层只放行 GET 与 DELETE**：`PUT`/`POST`/`PATCH` 全部 `404 page not found`（裸文本）。服务级更新必须走栈更新或 SSH `docker service update`
+1. **Docker 改服务只有 `POST /services/{id}/update?version=N`**（没有 `PUT`/`PATCH`，写错就 404）。直连改单服务用 `svc edit`；要保证栈文件同步才用 `stacks update`
 2. **JWT 放 `X-API-KEY` 会 401**：必须 `Authorization: Bearer`；`X-API-KEY` 是 API key 专用
 3. **登录失败分三种**：密码错 → 422；连续登录触发限流 → 403（此时旧 JWT 仍有效，等几分钟或改用 `--token`）；JWT 失效 → 401
 4. **Portainer 运行时不自带 OpenAPI**：`/api/openapi.json`、`/api/docs` 全 404；规格去 `api-docs.portainer.io/versions/ce/<ver>/openapi.yaml`
@@ -188,6 +204,8 @@ portainer-manager/
 │   ├── references/
 │   │   ├── endpoints.md               # 鉴权 + 两条通道 + 三类 404 + 端点速查
 │   │   ├── schemas.md                 # 对象字段 / 枚举
+│   │   ├── commands.md                # 完整命令表（只读 + 写操作 + svc edit）
+│   │   ├── playbooks.md               # 典型任务剧本（按场景查）
 │   │   ├── pitfalls.md                # 实测坑全集（35 条）
 │   │   └── curl.md                    # 手写 curl/jq 片段
 │   └── scripts/

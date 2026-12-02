@@ -4,7 +4,7 @@ description: "Portainer CE 管理 Docker Swarm 服务的运维指南：查询栈
 license: MIT
 metadata:
   author: iding2959
-  version: "0.1.0"
+  version: "0.2.0"
   language: zh
 ---
 
@@ -69,23 +69,47 @@ n8n  n8n   replicated  1/1        5678->5678  ghcr.io/deluxebear/n8n:2.36.9-chs 
 
 | 文件 | 什么时候读 |
 |---|---|
+| `references/commands.md` | 完整命令表（只读 + 写操作 + `svc edit` 全部参数） |
+| `references/playbooks.md` | 按场景的完整命令序列（巡检/换镜像/扩缩容/排障/改服务/清理…） |
 | `references/endpoints.md` | 调用约定（鉴权/两条通道/三类 404）+ 栈与 docker 透传端点速查 |
 | `references/schemas.md` | 要确认字段名、枚举值（Stack.Type/Status、Task.State、Service.Mode…） |
-| `references/pitfalls.md` | **排障前必读**：35 条坑 + 实测证据（正文只留 27 条高频，尤其前 3 条） |
-| `references/curl.md` | 需要手写 curl 或脱离 CLI 调用时 |
+| `references/pitfalls.md` | **排障前必读**：35 条坑全集 + 实测证据（SKILL.md 正文只留最常踩的 5 条） |
+| `references/curl.md` | 需要手写 curl 或脱离 CLI 调用时（含改服务、看日志的正确写法） |
 
-## 2. 关键限制：改服务只能走栈
+## 2. 改服务的两条路：直连单服务 vs 走栈
 
-**Docker 透传层只放行 GET 与 DELETE，`PUT`/`POST`/`PATCH` 全部 `404 page not found`**（实测）。
+先纠正一个流传很广的说法：**「Docker 透传层只放行 GET/DELETE」是错的**（2026-12-02 复测）。
+真相是：
 
-所以「扩缩容 / 改镜像 / 改环境变量」**不能**直接 `PUT /docker/services/{id}`，只有三条路：
+| 方法 | 结果 | 说明 |
+|---|---|---|
+| `GET` | ✅ | 全部放行 |
+| `DELETE` | ✅ | 全部放行 |
+| **`POST`** | ✅ **放行** | `POST /services/{id}/update`、`/networks/create`、`/volumes/create` 都真执行 |
+| `PUT` / `PATCH` | ❌ `404 page not found` | Docker 引擎本身就没有这两个方法 |
 
-1. **栈更新**（本 CLI 的 `stacks update` / `services scale`）——改 compose 重新部署整栈，可审计可回滚 ✅ 推荐
-2. SSH 到节点 `docker service update`——精确改单服务，不重排其他服务
-3. Portainer Web UI 的 Stack Editor
+当年「PUT 全 404」的结论对了一半：**Docker 改服务只有 `POST /services/{id}/update`**（带 `?version=N`），
+没有 `PUT /services/{id}`。写错方法自然 404，不等于代理层拦了 POST。
 
-**代价**：改单个服务会影响整个栈的部署（其余服务也会走一次更新流程）。
-需要只动一个服务时，用 SSH + `docker service update`。
+| 场景 | 用哪个 | 后果 |
+|---|---|---|
+| 只动**一个**服务（加环境变量/挂载/换镜像/改资源限制） | **`svc edit`**（直连 `POST /services/{id}/update`） | 只重排这一个服务的任务，其余服务不重启 ✅ |
+| 改多个服务 / 改顶层 `networks:` `volumes:` / compose 是唯一真相 | `stacks update` | 整个栈重新部署，其余服务也会走一次更新 |
+
+```bash
+# 直连单服务：加环境变量 + 挂载（先 dry-run 看差异）
+python3 scripts/portainer.py svc edit api --set-env LOG_LEVEL=debug \
+  --add-mount /data/app:/app/data:ro --dry-run
+python3 scripts/portainer.py svc edit api --set-env LOG_LEVEL=debug \
+  --add-mount /data/app:/app/data:ro --yes
+```
+
+**直连的代价**：改动只活在服务 Spec 里，**栈文件不会跟着变**。下次谁重新部署这个栈，
+改动就被栈文件覆盖回去。所以直连改完之后，要嘛同步把栈文件改掉（`stacks update`），
+要嘛明确接受「这个服务的真相在 Spec 里」。
+
+`services scale` 仍然走栈（因为副本数写在 compose 的 `deploy.replicas` 里）；
+想绕过栈改副本，用 `raw POST /api/endpoints/1/docker/services/{id}/update?version=N`。
 
 ## 3. 配置
 
@@ -142,272 +166,55 @@ PORTAINER_TOKEN_CACHE=/dev/null ...
 
 ## 4. 命令全表
 
-### 3.1 只读视图
+高频命令（全表见 `references/commands.md`）：
 
 | 命令 | 作用 |
 |---|---|
-| `health` | Portainer 版本 + Docker 引擎 + Swarm 拓扑 + 快照汇总 |
-| `ping` | 只查 Portainer 存活（不碰 Docker） |
-| `stacks list [--search S] [--status active\|inactive]` | 栈清单（ID/名称/类型/环境/状态/Git/更新人） |
-| `stacks get <id\|name>` | 栈详情 |
-| `stacks file <id\|name> [--save PATH]` | 打印或保存栈的 compose 原文 |
-| `services list [--stack S] [--search S]` | 服务清单（栈/服务/模式/**运行-期望副本**/端口/镜像） |
-| `services get <svc>` | 服务详情（含 40 个环境变量） |
-| `services logs <svc> [--tail N]` | 服务日志（取最新任务容器） |
-| `nodes list` / `nodes get <id\|host>` | 节点（角色/状态/可用性/CPU/内存/引擎） |
-| `tasks list [--service S] [--state S] [--failed-only] [--all]` | 任务（默认隐藏 shutdown 历史） |
-| `containers list [--all] [--stack S] [--search S]` | 容器（含栈归属、健康状态） |
-| `networks list [--scope local\|swarm]` / `networks get <name>` | 网络（含接入容器与 IPv4） |
-| `volumes list [--dangling] [--search S] [--stack S]` / `volumes get <name>` | 卷；`get` 会反查在用容器 |
-| `images list [--search S] [--dangling] [--limit N]` | 镜像（按体积降序，查磁盘占用） |
-| `configs list [--search S]` / `configs get <name>` | Swarm config；`get` 反查引用它的服务 |
-| `secrets list [--search S]` / `secrets get <name>` | Swarm secret（值不可读）；`get` 反查引用服务 |
-| `endpoints list` | Portainer 环境列表与快照 |
-| `settings show` | Portainer 公开设置 |
-| `users list` / `teams list` | 用户（Role 1=admin 2=user）/ 团队 |
-| `registries list` | 镜像仓库（**凭据已脱敏**） |
+| `health` / `ping` | 三合一探针 / 只查 Portainer 存活 |
+| `stacks list \| get \| file` | 栈清单 / 详情 / compose 原文 |
+| `services list [--stack S]` / `services get <svc>` | 服务清单 / 详情（含环境变量） |
+| `services logs <svc> [--tail N] \| --stack S` | 服务日志 / **整栈日志**（已剥 Docker 帧头） |
+| `svc edit <svc> --set-env K=V --add-mount SRC:DST` | **改单服务**（环境变量/挂载/镜像/资源限制） |
+| `stacks update <s> --service SVC --set-env K=V` | 改栈文件里的单服务（保证栈文件同步） |
+| `services scale <svc> -r N` | 改副本数（走栈重部署） |
+| `tasks list [--service S] [--failed-only]` | 任务（排障主力） |
+| `nodes / containers / networks / volumes / images / configs / secrets list` | 资源清单 |
+| `users / teams / registries / endpoints list` · `settings show` | Portainer 自身管理面 |
+| `raw <METHOD> <PATH>` | 任意端点逃生口 |
 
-### 3.2 写操作（增删改，全部需 `--yes`）
+约定：写操作**都要 `--yes`**，且都支持 `--dry-run`（`stacks delete/start/stop` 除外）；
+`--json` 输出原始 JSON 可接 `jq`。敏感内容（口令、secret）只从 `--from-file`/`--from-stdin`/环境变量读，
+不走命令行参数——那会留在 shell history 与 `ps` 里。
 
-| 资源 | 创建 | 修改 | 删除 |
-|---|---|---|---|
-| **栈** | `stacks create --name N --file PATH` | `stacks update <s> --file PATH \| --set-image SVC=IMG [--prune] [--repull]` | `stacks delete <s>` |
-| **服务** | （随栈创建） | `services scale <svc> -r N`（走栈重部署） | （随栈删除） |
-| **卷** | `volumes create <name> [--driver] [--label K=V] [--opt K=V]` | （Docker 卷不可改，只能重建） | `volumes delete <name>` |
-| **网络** | `networks create <name> [--overlay] [--subnet CIDR] [--internal]` | （Docker 网络不可改） | `networks delete <name>` |
-| **镜像** | `images pull <ref>` | — | `images delete <ref>` / `images prune [--all]` |
-| **Config** | `configs create <name> --from-file PATH \| --from-stdin` | （Docker 不可改，需重建） | `configs delete <name>` |
-| **Secret** | `secrets create <name> --from-file PATH \| --from-stdin` | （Docker 不可改，需重建） | `secrets delete <name>` |
-| **仓库凭据** | `registries create --name --url [--username]` | — | `registries delete <registry>` |
-| **任意** | | | `raw <METHOD> <PATH>`（写方法需 --yes） |
+服务名三种写法都认：全名 `n8n_n8n`、栈内简称 `n8n`、显式 `栈:服务`（跨栈重名时用）。
 
-补充：整栈启停 `stacks start|stop <stack>`；所有写操作支持 `--dry-run`
-（`stacks delete/start/stop` 除外），零成本看将提交的请求体。
+## 5. 典型任务剧本（全文在 `references/playbooks.md`）
 
-**为什么口令/password 一律不给命令行参数**：`images`/`configs`/`secrets`/`registries` 的
-敏感内容只从 `--from-file`、`--from-stdin` 或环境变量读。命令行参数会留在 shell history
-和 `ps` 输出里，等于泄漏。
-
-### 3.3 服务名解析（三级匹配）
-
-Docker 里服务全名是 `<栈名>_<服务名>`，CLI 三种写法都认：
-
-```bash
-python3 scripts/portainer.py services get n8n_n8n    # 全名（最稳）
-python3 scripts/portainer.py services get n8n        # 栈内简称（栈唯一时可用）
-python3 scripts/portainer.py services get n8n:n8n    # 栈:服务（跨栈重名时用）
-```
-
-简称命中多个服务时报错并列出全名。无栈服务（如 `sandbox-api`）只能用全名。
-
-## 5. 典型任务剧本
-
-### 5.1 全量巡检
-
-```bash
-for c in health "stacks list" "services list" "nodes list" "tasks list --failed-only"; do
-  echo "== $c"; python3 scripts/portainer.py $c; echo; done
-
-# 期望副本 vs 实际运行（找 0/N 的服务）
-python3 scripts/portainer.py --json services list \
-  | jq -r '.[] | .Spec as $s
-      | "\($s.Name)\t\($s.Mode.Replicated.Replicas // "global")"' | head -40
-```
-
-### 5.2 更新某个服务的镜像并重新部署
-
-```bash
-# 1) 先看当前镜像与栈文件
-python3 scripts/portainer.py services get n8n
-python3 scripts/portainer.py stacks file n8n
-
-# 2) dry-run 看将提交的完整 compose（不会发请求）
-python3 scripts/portainer.py stacks update n8n \
-  --set-image n8n=ghcr.io/deluxebear/n8n:2.37.0 --dry-run
-
-# 3) 确认无误后执行（会重新部署整个 n8n 栈）
-python3 scripts/portainer.py stacks update n8n \
-  --set-image n8n=ghcr.io/deluxebear/n8n:2.37.0 --yes
-
-# 4) 核对：几十秒后用任务状态确认
-python3 scripts/portainer.py tasks list --service n8n
-python3 scripts/portainer.py services list --stack n8n
-```
-
-要强制拉新镜像（tag 不变但内容变了）时加 `--repull`（对应 `RepullImageAndRedeploy`，
-`PullImage` 自 2.36 起已废弃）。
-
-### 5.3 扩缩容
-
-```bash
-# 先看现在跑几个
-python3 scripts/portainer.py services list --stack n8n
-
-# 扩到 2 副本（走栈重新部署）
-python3 scripts/portainer.py services scale n8n -r 2 --dry-run
-python3 scripts/portainer.py services scale n8n -r 2 --yes
-
-# 停机 = 副本数 0
-python3 scripts/portainer.py services scale n8n -r 0 --yes
-```
-
-**注意**：`-r 0` 不是删除服务，服务定义还在，`services list` 仍能看到（`0/0`）。
-
-### 5.4 服务起不来时排障
-
-判读顺序（自上而下）：
-
-```bash
-# 1) 任务状态：failed / rejected / pending 还是 running？
-python3 scripts/portainer.py tasks list --service <svc> --all
-#    State.Message 里通常有直接原因（"No suitable node"、"no available port"、"shutdown"）
-
-# 2) 看日志
-python3 scripts/portainer.py services logs <svc> --tail 100
-
-# 3) 节点是否 ready / 是否 drain
-python3 scripts/portainer.py nodes list
-
-# 4) 镜像在不在、拉取失败没
-python3 scripts/portainer.py images list --search <镜像名>
-
-# 5) 端口冲突？ingress 里同端口被别的服务占了
-python3 scripts/portainer.py services list | grep <端口>
-```
-
-常见对应关系：
-
-| 现象 | 大概率原因 |
+| 场景 | 剧本 |
 |---|---|
-| `State=failed` 且 `Message` 含 `No suitable node` | 放置约束不满足（如 `node.role == manager` 但节点 drain） |
-| `State=rejected` | 约束/资源不满足，任务被调度器拒绝 |
-| 任务反复重建（同 Slot 多个任务） | 容器启动即退出，看日志末尾 |
-| `Status=running/期望=0` | 期望副本数是 0（被 scale 到 0 或栈里 replicas: 0） |
-| 服务存在但列表显示 `运行/期望 0/global` | global 模式没有固定目标，实际数等于节点数 |
+| 全量巡检 | 一条循环跑完 health/栈/服务/节点/失败任务 |
+| 换某个服务的镜像并重新部署 | `stacks update --set-image` 三步走（dry-run → 执行 → 核对） |
+| 扩缩容 / 停机 | `services scale -r N`（0 = 停机，不删服务） |
+| **服务起不来排障** | 任务状态 → 日志 → 节点 → 镜像 → 端口，五步判读表 |
+| **加环境变量 / 挂载 / 换镜像 / 改资源限制** | `svc edit` 与 `stacks update --service` 的对照与注意事项 |
+| 整栈启停 | `stacks stop/start`（官方 StackStop/Start，不是改副本数） |
+| 从本地 compose 建新栈 | `stacks create` + 外部 overlay 网络写法 |
+| 磁盘占用排查与清理 | `images prune` / 悬空卷清理的正确顺序 |
+| 卷 / 网络 / Config / Secret / 仓库凭据 | 增删查与「不可变对象」的绕法 |
 
-### 5.5 整栈启停
+需要具体命令时读 `references/playbooks.md` 对应小节，别整份加载。
 
-```bash
-python3 scripts/portainer.py stacks stop n8n  --yes   # StackStop：停掉全栈服务
-python3 scripts/portainer.py stacks start n8n --yes   # StackStart：拉起全栈
-```
+## 6. 最常踩的 5 条（完整 35 条见 `references/pitfalls.md`）
 
-这是官方 spec 的独立端点（`POST /api/stacks/{id}/{stop,start}`），**不是**把每个服务副本改 0。
+1. **【纪律】不要拿真实资源 id 做「方法探测」。** 对真实服务 id 发 `DELETE` 会真删服务（本 skill 编写时就误删过一个生产服务）。只读探测只用 `GET`；写操作先有明确意图并取得人类确认。
+2. **改服务的端点是 `POST /services/{id}/update?version=N`**，没有 `PUT`；`PUT`/`PATCH` 的 404 是 Docker 没这语义，不是代理拦截。整体回填 Spec，漏字段会被清空。
+3. **登录 403 是限流不是凭据错。** 一条命令一次登录，连跑十几条就触发；CLI 已默认把 JWT 落盘复用，**别加 `--token-cache off` 跑批量**。三态：422=凭据错 / 403=限流 / 401=JWT 失效。
+4. **JWT 必须 `Authorization: Bearer`**，放 `X-API-KEY` 会 `401 Invalid JWT token`（那是 access token 专用）。
+5. **`PUT /api/stacks/{id}` 返回 200 不代表改了**：2.45.1 实测出现过「200 但回读是旧内容」，后续 scale 会以旧栈文件覆盖。CLI 写完一律回读校验。
 
-### 5.6 从本地 compose 创建新栈
-
-```bash
-python3 scripts/portainer.py stacks create --name demo --file ./docker-compose.yml --dry-run
-python3 scripts/portainer.py stacks create --name demo --file ./docker-compose.yml \
-  --env TZ=Asia/Shanghai --yes
-```
-
-需要栈里的服务都挂在 `sf-net` 之类的**外部 overlay 网络**上时，compose 里要写：
-
-```yaml
-networks:
-  sf-net:
-    external: true
-```
-
-### 5.7 磁盘占用排查与清理
-
-```bash
-# 1) 看占用（宿主侧最准，Portainer 的 volumes 常缺 UsageData）
-docker system df
-
-# 2) Portainer 侧：最大的镜像 / 悬空镜像 / 未引用卷
-python3 scripts/portainer.py images list --limit 20
-python3 scripts/portainer.py images list --dangling
-python3 scripts/portainer.py volumes list --dangling
-
-# 3) 预览会删什么（dry-run 不需要 --yes）
-python3 scripts/portainer.py images prune --all --dry-run
-python3 scripts/portainer.py volumes list --dangling
-
-# 4) 执行清理
-python3 scripts/portainer.py images prune --all --yes    # 无容器引用的镜像
-python3 scripts/portainer.py --json volumes list --dangling \
-  | jq -r '.[].Name' | while read -r v; do
-      python3 scripts/portainer.py volumes delete "$v" --yes
-    done
-```
-
-`images prune` 默认只清**悬空**（无 tag）镜像；`--all` 才会连「有 tag 但无容器引用」的
-备用镜像一起清——后者往往是你留着重滚的版本，所以要显式给 `--all`。
-
-本环境的卷普遍没有 `UsageData`，所以大小/引用列显示 `-`，**不代表卷是空的**；
-`volumes get <name>` 会反查真实在用容器，比 Docker 给的计数可靠。
-
-### 5.8 卷 / 网络 / Config / Secret / 仓库凭据的日常操作
-
-```bash
-# --- 卷：建、查（反查在用容器）、删 ---
-python3 scripts/portainer.py volumes create appdata --label env=prod
-python3 scripts/portainer.py volumes get appdata       # 会列出哪些容器在挂它
-python3 scripts/portainer.py volumes delete appdata --yes
-
-# --- 网络：overlay 要加 --overlay（会自动带 Attachable）---
-python3 scripts/portainer.py networks create app-net --overlay --subnet 10.0.20.0/24
-python3 scripts/portainer.py networks get app-net
-python3 scripts/portainer.py networks delete app-net --yes
-
-# --- 镜像 ---
-python3 scripts/portainer.py images pull nginx:1.27-alpine
-python3 scripts/portainer.py images delete nginx:1.27-alpine --yes
-python3 scripts/portainer.py images prune --all --dry-run   # 预览不需要 --yes
-python3 scripts/portainer.py images prune --all --yes
-
-# --- Config / Secret：内容从文件或 stdin 来，绝不走命令行 ---
-python3 scripts/portainer.py configs create nginx-conf --from-file ./nginx.conf --stack myapp
-python3 scripts/portainer.py configs get nginx-conf    # 列出引用它的服务
-python3 scripts/portainer.py configs delete nginx-conf --yes
-
-printf '%s' "$STRONG_PASSWORD" | python3 scripts/portainer.py secrets create db-pass --from-stdin
-python3 scripts/portainer.py secrets get db-pass
-python3 scripts/portainer.py secrets delete db-pass --yes
-
-# --- 仓库凭据（口令从文件或 $PORTAINER_REGISTRY_PASSWORD 来）---
-python3 scripts/portainer.py registries create \
-  --name harbor --url registry.example.com:5000 --registry-username admin \
-  --password-file /run/secrets/harbor-pass
-python3 scripts/portainer.py registries delete harbor --yes
-```
-
-两个能省一轮试错的点：**config 与 secret 都是不可变对象**，没有 update——改内容只能建新对象
-再更新引用它的服务；另外删除仍被服务引用的对象会 `409`，所以先跑 `get` 变体，它会告诉你
-具体要更新哪些服务。
-
-## 6. 关键坑（完整清单见 `references/pitfalls.md`）
-
-1. **【纪律】不要拿真实资源 id 做「方法探测」。** 对真实服务 id 发 `DELETE` 会真删服务（本 skill 编写时就因此误删过一个生产服务）。只读探测只用 `GET`；写操作先有明确意图并取得人类确认。「返回 404 所以安全」是错的——404 只说明该 id 不存在。
-2. **Docker 透传层只放行 GET 与 DELETE**，`PUT`/`POST`/`PATCH` 一律 `404 page not found`（裸文本）。服务级更新必须走栈更新或 SSH。
-3. **JWT 放 `X-API-KEY` 会 401。** 必须 `Authorization: Bearer`；`X-API-KEY` 是 API key 专用。
-4. **登录失败有三种响应**：账号密码错误 → **422**；**连续登录触发限流 → 403**（此时旧 JWT 仍有效，别以为凭据坏了，等几分钟或改用 `--token`）；JWT 失效 → 401。**根因是「一条命令一次登录」，CLI 已默认把 JWT 落盘复用（见 3.1），别加 `--token-cache off` 去测批量脚本。**
-5. **Portainer 运行时不自带 OpenAPI**：`/api/openapi.json`、`/api/docs`、`/api/swagger.json` 全 404。规格去 `https://api-docs.portainer.io/versions/ce/<ver>/openapi.yaml` 取（是索引，还要再下对应 tag 文件）。
-6. **`docker service create` 重建服务时容器级 stack 标签会丢**：只给服务级 `--label` 不够，容器需要 `--container-label`。丢了会让 `containers list --stack` 漏掉该服务，但服务本身照常运行。
-7. **容器日志混有 Docker 流复用帧头**，直接打印会有前导乱码；要干净文本用 `tr -d '\000'`。
-8. **`GET /api/system/info` 字段几乎全 null**，真实信息在 `/docker/info` 与 `/docker/version`。
-9. **Endpoint 快照的 `DockerSnapshotRaw.Swarm` 是 null**，Swarm 拓扑要打 `/docker/swarm`；快照计数也滞后。
-10. **栈名 ≠ 服务名**：栈 `n8n` → 服务 `n8n_n8n`。CLI 三级匹配，但跨栈重名时要用 `栈:服务`。
-11. **`PUT /api/stacks/{id}` 要完整 StackFileContent**，不是 patch；漏字段会被整段覆盖。先 `stacks file` 取原文再改。
-12. **compose 缩进不统一**（2 空格与 4 空格都见过），行级编辑必须探测缩进；顶层 `networks:` 也以冒号结尾，不看层级会被当成服务块写坏文件。
-13. **`PullImage` 已废弃（2.36）**，用 `RepullImageAndRedeploy`。
-14. **整栈启停是独立端点**（`POST /stacks/{id}/start|stop`），不是改副本数。
-15. **任务列表 150 条里 107 条是 shutdown 历史**，排障要过滤 `DesiredState != shutdown`（CLI 默认已过滤，`--all` 看全部）。
-16. **镜像 `RepoTags` 可能为空**（悬空），服务镜像常带 `@sha256:` 摘要，展示前要截断。
-17. **`volumes` 返回 `{Volumes:[...]}` 不是裸数组**（其他列表都是裸数组）。
-18. **创建栈必须带 `SwarmID`**（两版都要求），漏传 → `400 Invalid Swarm ID`。CLI 自动从 `/docker/swarm` 取。
-19. **【高风险】PUT 返回 200 不代表栈文件真改了**：2.45.1 实测出现过「200 但回读是旧内容」，而 `scale` 以栈文件为准，会把镜像悄悄改回去。CLI 写完一律回读校验。
-20. **跨节点取不到容器日志**：`containers/{id}/logs` 只能访问 agent 所在节点，跨节点 404 `No such container`；容器列表也只列本机容器。要 SSH 到目标节点 `docker logs`。
-21. **整栈 `stop` 会移除服务定义；`start` 对 active 栈 409、对已停栈可能超时且只重建为 `0/0`**。日常停单服务用 `services scale -r 0`。
-22. **镜像拉不到时任务是 `rejected` 不是 `failed`**，且会在节点间反复重试；排障要按 `rejected` 一起看。
-23. **多节点上 `node2` 的 `Status.Addr` 可能是 `0.0.0.0`**，按地址识别节点会失效，用 Hostname。
-24. **JWT 与 access token 是两种凭据**：JWT 走 `Authorization: Bearer`，UI 生成的 access token 才走 `X-API-Key`。CLI 的 `--token` 只支持前者。
-25. **CLI 建的栈在 UI 里是 "Limited control"**，Update/Remove 灰掉，且同内容重建会 409——这类栈改不了 API，
-    要用 `docker stack deploy` 重放 compose。对 Portainer 自己承载的栈是无解的死结（删了没人发命令）。
-26. **旧建栈路径 `POST /api/stacks?type=swarm&method=string` 在 2.45.x 已 405**，只剩 `/api/stacks/create/swarm/{string,file,repository}`。
-27. **「页面很卡」先测 `127.0.0.1:9000/api/system/status` 的 TTFB**：毫秒级就说明问题在反代/隧道，不在 Portainer（公网隧道实测 0.75–1.9s）。
+其余高频坑速记：容器日志带 Docker 帧头（CLI 已剥）· 栈名 ≠ 服务名（`栈:服务` 最稳）· 跨节点取不到容器日志 · 镜像拉不到是 `rejected` 不是 `failed` ·
+`volumes` 返回 `{Volumes:[...]}` · 建栈必须带 `SwarmID` · `PullImage` 已废弃用 `RepullImageAndRedeploy` ·
+整栈 `stop` 会移除服务定义。
 
 ## 7. 端点速查
 

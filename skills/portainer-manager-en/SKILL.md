@@ -4,7 +4,7 @@ description: "Portainer CE management skill for Docker Swarm services: inspect s
 license: MIT
 metadata:
   author: iding2959
-  version: "0.1.0"
+  version: "0.2.0"
   language: en
 ---
 
@@ -56,9 +56,11 @@ python3 scripts/portainer.py tasks list --failed-only
 
 | File | Read when |
 |---|---|
+| `../portainer-manager/references/commands.md` | Full command table (read + write + `svc edit` options) |
+| `../portainer-manager/references/playbooks-en.md` | Scenario playbooks (sweep / image / scale / troubleshooting / service edits) |
 | `../portainer-manager/references/endpoints.md` | Call conventions (auth, two channels, three 404 shapes) + endpoint lookup |
 | `../portainer-manager/references/schemas.md` | Field names and enums (Stack.Type/Status, Task.State, Service.Mode…) |
-| `../portainer-manager/references/pitfalls.md` | **Read before troubleshooting**: 35 pitfalls with evidence (27 high-frequency ones in the body) |
+| `../portainer-manager/references/pitfalls.md` | **Read before troubleshooting**: all 35 pitfalls with evidence (SKILL.md body keeps only the top 5) |
 | `../portainer-manager/references/curl.md` | Writing raw curl instead of using the CLI |
 
 > Both skills are installed together by default; the CLI and references live under
@@ -130,7 +132,8 @@ Multiple instances can share one cache file without overwriting each other's ent
 | Resource | Create | Update | Delete |
 |---|---|---|---|
 | **Stacks** | `stacks create --name N --file PATH` | `stacks update <s> --file PATH \| --set-image SVC=IMG [--prune] [--repull]` | `stacks delete <s>` |
-| **Services** | (via stack) | `services scale <svc> -r N` (redeploys the stack) | (via stack) |
+| **Service (direct)** | (via stack) | `svc edit <svc> --set-env K=V \| --unset-env K \| --set-image IMG \| --add-mount SRC:DST[:ro] \| --remove-mount DST \| --add-label K=V \| --limit-cpus N \| --limit-memory 512m` | (via stack) |
+| **Service replicas** | — | `services scale <svc> -r N` (redeploys the stack) | — |
 | **Volumes** | `volumes create <name> [--driver] [--label K=V] [--opt K=V]` | (immutable in Docker — recreate) | `volumes delete <name>` |
 | **Networks** | `networks create <name> [--overlay] [--subnet CIDR] [--internal]` | (immutable in Docker) | `networks delete <name>` |
 | **Images** | `images pull <ref>` | — | `images delete <ref>` / `images prune [--all]` |
@@ -166,212 +169,61 @@ and that is not obvious when the stack name or the service name itself contains 
 the service `cloudflared_cloudflare-tunnel` in stack `cloudflared` is reachable as
 `cloudflared:cloudflare-tunnel`, not as `cloudflared`.
 
-## 4. Hard limit: change services through stacks
+## 4. Changing a service: direct single-service edit vs the stack
 
-**The Docker proxy forwards only GET and DELETE.** `PUT`/`POST`/`PATCH` on
-`/api/endpoints/{id}/docker/services/{id}` all return `404 page not found` (measured).
+The claim "the Docker proxy only forwards GET and DELETE" is **wrong** (re-verified 2026-12-02):
 
-So scaling, changing an image, or changing env vars **cannot** be done with `PUT /docker/services/{id}`.
-Three options exist:
+| Method | `/services/{id}` | `/services/{id}/update` |
+|---|---|---|
+| `GET` / `DELETE` | ✅ | — |
+| **`POST`** | ❌ | ✅ **forwarded and really executed** |
+| `PUT` / `PATCH` | ❌ `404 page not found` | ❌ |
 
-1. **Stack update** (`stacks update` / `services scale`) — edit compose, redeploy, auditable ✅ recommended
-2. SSH to a node and run `docker service update` — precise, does not touch other services
-3. Portainer UI Stack Editor
+`PUT`/`PATCH` 404 because **Docker has no such semantics** — not because the proxy blocks them.
+Changing a service in Docker is always `POST /services/{id}/update?version=N`, where `version`
+is an optimistic lock and the body is the **complete** Spec.
 
-Trade-off: updating one service redeploys the whole stack. When only one service must change,
-use `docker service update` over SSH.
-
-## 5. Playbooks
-
-### 5.1 Full sweep
-
-```bash
-for c in health "stacks list" "services list" "nodes list" "tasks list --failed-only"; do
-  echo "== $c"; python3 scripts/portainer.py $c; echo; done
-```
-
-### 5.2 Update a service image and redeploy
+| Goal | Use | Effect |
+|---|---|---|
+| Touch **one** service (env, mounts, image, limits) | **`svc edit`** | Only that service's tasks are recreated |
+| Several services, or the compose file must stay authoritative | `stacks update` | Whole stack redeployed |
 
 ```bash
-python3 scripts/portainer.py services get n8n            # current image
-python3 scripts/portainer.py stacks file n8n             # current compose
-
-# Dry run prints the exact compose that would be submitted
-python3 scripts/portainer.py stacks update n8n \
-  --set-image n8n=ghcr.io/deluxebear/n8n:2.37.0 --dry-run
-
-python3 scripts/portainer.py stacks update n8n \
-  --set-image n8n=ghcr.io/deluxebear/n8n:2.37.0 --yes
-
-# Verify after ~30s
-python3 scripts/portainer.py tasks list --service n8n
+python3 scripts/portainer.py svc edit api --set-env LOG_LEVEL=debug \
+  --add-mount /data/app:/app/data:ro --dry-run
+python3 scripts/portainer.py svc edit api --set-env LOG_LEVEL=debug \
+  --add-mount /data/app:/app/data:ro --yes
 ```
 
-Use `--repull` (maps to `RepullImageAndRedeploy`) to force a pull when the tag is unchanged.
-`PullImage` is deprecated since 2.36.
+**Cost of going direct**: the change lives only in the service Spec; the stack file is *not* updated,
+so the next `stacks update`/scale of that stack overwrites it. `services scale` still goes through
+the stack because replicas live in `deploy.replicas`.
 
-### 5.3 Scale
+## 5. Playbooks (full text in `references/playbooks-en.md`)
 
-```bash
-python3 scripts/portainer.py services scale n8n -r 2 --dry-run
-python3 scripts/portainer.py services scale n8n -r 2 --yes
-python3 scripts/portainer.py services scale n8n -r 0 --yes   # stop: replicas=0, definition kept
-```
-
-`-r 0` is not deletion; the service still appears with `0/0`.
-
-### 5.4 Troubleshooting a service that will not come up
-
-```bash
-# 1) Task states, including history
-python3 scripts/portainer.py tasks list --service <svc> --all
-#    Status.Message usually states the reason directly
-
-# 2) Logs
-python3 scripts/portainer.py services logs <svc> --tail 100
-
-# 3) Node readiness / drain state
-python3 scripts/portainer.py nodes list
-
-# 4) Image present?
-python3 scripts/portainer.py images list --search <image>
-
-# 5) Port conflict?
-python3 scripts/portainer.py services list | grep <port>
-```
-
-| Symptom | Likely cause |
+| Scenario | Playbook |
 |---|---|
-| `State=failed`, message contains `No suitable node` | Placement constraint unsatisfiable (e.g. manager-only while drained) |
-| `State=rejected` | Scheduler rejected: constraints or resources |
-| Task recreated repeatedly at the same slot | Container exits immediately — read log tail |
-| `running/desired 0` | Desired replicas is 0 (scaled down, or `replicas: 0` in compose) |
-| `0/global` | Global mode has no fixed target; actual equals node count |
+| Full sweep | one loop over health / stacks / services / nodes / failed tasks |
+| Update a service image and redeploy | `stacks update --set-image`, three steps |
+| Scale / take down | `services scale -r N` (0 = stopped, definition kept) |
+| **Service will not start** | decision table: tasks → logs → nodes → images → ports |
+| **Add env vars / mounts / image / limits** | `svc edit` vs `stacks update --service` |
+| Start / stop a whole stack | `stacks stop/start` (not a replica change) |
+| Create a stack from a local compose file | `stacks create` + external overlay network note |
+| Disk usage: inspect and reclaim | `images prune`, dangling volumes |
+| Volumes / networks / configs / secrets / registries | CRUD and the immutability workarounds |
 
-### 5.5 Start / stop a whole stack
+Read the matching section of `references/playbooks-en.md` when you need the actual commands.
 
-```bash
-python3 scripts/portainer.py stacks stop n8n  --yes
-python3 scripts/portainer.py stacks start n8n --yes
-```
+## 6. The five most common traps (all 35 in `references/pitfalls.md`)
 
-These call `POST /api/stacks/{id}/{stop,start}` — **not** setting every replica to 0.
+1. **Never probe methods against real resource ids.** `DELETE` on a real service id really deletes it (this skill lost a production service that way). Read-only probing uses `GET` only; writes need a clear intent and human confirmation.
+2. **Changing a service is `POST /services/{id}/update?version=N`** — there is no `PUT`; a 404 on `PUT`/`PATCH` means Docker has no such semantics, not that the proxy blocks it. Send the **complete** Spec; omitted fields are wiped.
+3. **A login `403` means rate limiting, not bad credentials.** One login per command triggers it after a dozen calls; the CLI caches the JWT on disk by default — **do not run batches with `--token-cache off`**. 422 = bad credentials, 403 = throttled, 401 = expired JWT.
+4. **A JWT must be sent as `Authorization: Bearer`**; putting it in `X-API-KEY` returns `401 Invalid JWT token` (that header is for access tokens).
+5. **`PUT /api/stacks/{id}` returning 200 does not mean it changed** — observed on 2.45.1: 200 but the file still held the old content, and a later scale overwrote the change. The CLI always reads back and compares.
 
-### 5.6 Create a stack from a local compose file
-
-```bash
-python3 scripts/portainer.py stacks create --name demo --file ./docker-compose.yml --dry-run
-python3 scripts/portainer.py stacks create --name demo --file ./docker-compose.yml \
-  --env TZ=Asia/Shanghai --yes
-```
-
-To join an existing overlay network, the compose file must declare it external:
-
-```yaml
-networks:
-  sf-net:
-    external: true
-```
-
-### 5.7 Disk usage: inspect and reclaim
-
-```bash
-# 1) Ground truth is on the host — Portainer's volume objects usually lack UsageData
-docker system df
-
-# 2) Portainer side: largest images / tagless leftovers / unreferenced volumes
-python3 scripts/portainer.py images list --limit 20
-python3 scripts/portainer.py images list --dangling
-python3 scripts/portainer.py volumes list --dangling
-
-# 3) Preview what would be removed (dry-run does not need --yes)
-python3 scripts/portainer.py images prune --all --dry-run
-
-# 4) Execute
-python3 scripts/portainer.py images prune --all --yes     # images no container references
-python3 scripts/portainer.py --json volumes list --dangling \
-  | jq -r '.[].Name' | while read -r v; do
-      python3 scripts/portainer.py volumes delete "$v" --yes
-    done
-```
-
-`images prune` by default removes only **dangling** (tagless) images; `--all` also removes tagged
-images that no container references. Those tagged ones are often the rollback versions you kept
-on purpose, which is why `--all` has to be explicit.
-
-Volumes in this environment generally lack `UsageData`, so the size/reference columns show `-` —
-that does **not** mean the volume is empty. `volumes get <name>` reverse-looks-up the containers
-actually using it, which is more reliable than Docker's own ref count.
-
-### 5.8 Managing volumes, networks, configs, secrets and registries
-
-```bash
-# --- Volumes: create, inspect (reverse-lookup containers), delete ---
-python3 scripts/portainer.py volumes create appdata --label env=prod
-python3 scripts/portainer.py volumes get appdata      # shows which containers mount it
-python3 scripts/portainer.py volumes delete appdata --yes
-
-# --- Networks: overlay networks need --overlay (adds Attachable automatically) ---
-python3 scripts/portainer.py networks create app-net --overlay --subnet 10.0.20.0/24
-python3 scripts/portainer.py networks get app-net
-python3 scripts/portainer.py networks delete app-net --yes
-
-# --- Images ---
-python3 scripts/portainer.py images pull nginx:1.27-alpine
-python3 scripts/portainer.py images delete nginx:1.27-alpine --yes
-python3 scripts/portainer.py images prune --all --dry-run   # preview, no --yes needed
-python3 scripts/portainer.py images prune --all --yes
-
-# --- Configs / Secrets: content comes from a file or stdin, never the command line ---
-python3 scripts/portainer.py configs create nginx-conf --from-file ./nginx.conf --stack myapp
-python3 scripts/portainer.py configs get nginx-conf    # lists services referencing it
-python3 scripts/portainer.py configs delete nginx-conf --yes
-
-printf '%s' "$STRONG_PASSWORD" | python3 scripts/portainer.py secrets create db-pass --from-stdin
-python3 scripts/portainer.py secrets get db-pass
-python3 scripts/portainer.py secrets delete db-pass --yes
-
-# --- Registry credentials (password via file or $PORTAINER_REGISTRY_PASSWORD) ---
-python3 scripts/portainer.py registries create \
-  --name harbor --url registry.example.com:5000 --registry-username admin \
-  --password-file /run/secrets/harbor-pass
-python3 scripts/portainer.py registries delete harbor --yes
-```
-
-Two notes that save an iteration. First, **config and secret objects are immutable** — there is no
-update; change the content by creating a new object and updating the services that reference it.
-Second, deleting an object that a service still references fails with `409`, so run the `get`
-variant first: it tells you exactly which services to update.
-
-## 6. Key pitfalls (full list in `references/pitfalls.md`)
-
-1. **Never probe HTTP methods against a real resource id.** Sending `DELETE` to a real service id really deletes it (this happened while authoring this skill). Probe read-only with `GET`. "It returned 404, so it is safe" is wrong — 404 only means that id does not exist.
-2. **The Docker proxy forwards GET and DELETE only.** `PUT`/`POST`/`PATCH` return a bare `404 page not found`.
-3. **A JWT in `X-API-KEY` yields 401.** Use `Authorization: Bearer`.
-4. **Login failures come in three shapes**: wrong credentials → **422**; repeated logins hitting the rate limit → **403** (an existing JWT still works, so credentials are fine — wait, or reuse it via `--token`); expired JWT → 401. The root cause is "one login per command"; the CLI now caches the JWT on disk by default (§2.1), so do not add `--token-cache off` to batch scripts.
-5. **Portainer does not serve OpenAPI at runtime**: `/api/openapi.json`, `/api/docs`, `/api/swagger.json` are all 404. Fetch `https://api-docs.portainer.io/versions/ce/<ver>/openapi.yaml` (an index; per-tag files are needed for full definitions).
-6. **`docker service create` loses the container-level stack label** unless `--container-label` is used. The service still runs, but stack-based container filtering misses it.
-7. **Container logs contain Docker stream multiplexing frames**; strip NULs with `tr -d '\000'`.
-8. **`GET /api/system/info` is largely null**; use `/docker/info` and `/docker/version`.
-9. **Endpoint snapshot `DockerSnapshotRaw.Swarm` is null**; query `/docker/swarm`. Snapshot counters lag.
-10. **Stack name ≠ service name** (`n8n` → `n8n_n8n`); use `stack:service` to disambiguate.
-11. **`PUT /api/stacks/{id}` needs the complete StackFileContent**, not a patch.
-12. **Compose indentation varies** (2 and 4 spaces both observed); top-level `networks:` can be mistaken for a service block if indentation is ignored.
-13. **`PullImage` is deprecated** — use `RepullImageAndRedeploy`.
-14. **Whole-stack start/stop are separate endpoints**, not replica edits.
-15. **Most tasks are shutdown history** (107 of 150 here); filter on `DesiredState != shutdown`.
-16. **`RepoTags` can be empty**; service images often carry `@sha256:` suffixes.
-17. **`volumes` returns `{Volumes:[...]}`**, unlike the other list endpoints.
-18. **Stack creation requires `SwarmID`** on both versions; missing → `400 Invalid Swarm ID`. The CLI reads it from `/docker/swarm`.
-19. **A 200 from `PUT /stacks/{id}` does not prove the stack file changed.** On 2.45.1 the response was 200 while a read-back returned the old content — and `scale` redeploys from the stack file, silently reverting the image. The CLI read-back-verifies every write.
-20. **Container logs cannot cross nodes**: `containers/{id}/logs` only reaches containers on the agent's own node; otherwise `404 No such container`. Container lists are node-local too. SSH to the target node for `docker logs`.
-21. **`stacks stop` removes the service definitions; `start` returns 409 when active and may time out when stopped, rebuilding at `0/0`.** Use `services scale -r 0` to stop one service.
-22. **An unpullable image yields tasks in `rejected`, not `failed`**, retried across nodes. Include `rejected` in triage.
-23. **On multi-node clusters `Status.Addr` can be `0.0.0.0`**; identify nodes by Hostname, not address.
-24. **JWT and access tokens are different credentials**: JWT uses `Authorization: Bearer`; a UI-generated access token uses `X-API-Key`. The CLI's `--token` only supports the former.
-25. **A stack created by CLI shows as "Limited control" in the UI** (Update/Remove greyed out) and re-creating it returns 409. Manage those with `docker stack deploy`, not the API.
-26. **The legacy create path `POST /api/stacks?type=swarm&method=string` returns 405 on 2.45.x**; only `/api/stacks/create/swarm/{string,file,repository}` remains.
-27. **"The UI is slow" — measure `127.0.0.1:9000/api/system/status` TTFB first.** Milliseconds there means the problem is the reverse proxy or tunnel, not Portainer (public tunnel measured 0.75–1.9s).
+Other frequent ones: Docker log frame headers · stack name ≠ service name · cross-node container logs are unreachable · a failed image pull is `rejected`, not `failed` · `volumes` returns `{Volumes:[...]}` · stack create requires `SwarmID` · `PullImage` is deprecated in favour of `RepullImageAndRedeploy`.
 
 ## 7. Endpoint quick reference
 

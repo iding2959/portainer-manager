@@ -1,7 +1,8 @@
 # 实测坑全集（Portainer CE 2.39.4 + Docker 29.6.1 + 单节点 Swarm）
 
 > 标注：**[实测]** 在 `192.168.0.57:9000` 跑过；**[spec]** 来自官方 OpenAPI；**[未验证]** 环境不具备。
-> 排障前先读本文件，尤其是前三条。
+> **全文都在这里**（35 条）。SKILL.md 只保留最常踩的 5 条速记 + 本文件索引；
+> 需要细节时按小节标题检索，不必整份读。
 
 ## 0. 🔴 操作纪律：不要拿真实资源 id 做「方法探测」
 
@@ -16,18 +17,31 @@
 **误删后的恢复路径**（已验证可行）：从服务快照取完整 `Spec` → `docker service create` 按原样重建 →
 补齐**容器级** `com.docker.stack.namespace` 标签（见第 5 条）。bind 挂载与外部数据库的数据不受服务删除影响。
 
-## 1. 【实测】Docker 透传层只放行 GET 与 DELETE，不放行 PUT/POST
+## 1. 【实测·2026-12-02 已订正】透传层放行 POST；PUT/PATCH 404 是因为 Docker 没这两个方法
 
 ```
-GET    /api/endpoints/1/docker/services/{id}  → 200
-PUT    /api/endpoints/1/docker/services/{id}  → 404 page not found   ← 代理层无路由
-POST   /api/endpoints/1/docker/services/{id}  → 404 page not found
-PATCH  /api/endpoints/1/docker/services/{id}  → 404 page not found
-DELETE /api/endpoints/1/docker/services/{id}  → 200（真实删除！）
+GET    /api/endpoints/1/docker/services/{id}                 → 200
+POST   /api/endpoints/1/docker/services/{id}/update?version=N → 400（校验失败，但**路由在、真执行**）
+POST   /api/endpoints/1/docker/networks/create                → 400（同上）
+POST   /api/endpoints/1/docker/volumes/create                 → 200（真的建了卷）
+PUT    /api/endpoints/1/docker/services/{id}                  → 404 page not found
+PATCH  /api/endpoints/1/docker/services/{id}                  → 404 page not found
+DELETE /api/endpoints/1/docker/services/{id}                  → 200（真实删除！）
 ```
 
-**后果**：服务级扩缩容/改镜像**没法**用 `PUT /docker/services/{id}`。必须走：
-`PUT /api/stacks/{id}?endpointId=N`（改 compose 重新部署）或 SSH `docker service update`。
+**订正的经过**：早期是在真实服务 id 上分别试 `PUT` / `POST /services/{id}`（少了 `/update`），
+三个都 404，于是得出「POST 也被拦」的结论——**把「Docker 没有这个端点」误当成了「代理层不放行 POST」**。
+2026-12-02 用 `POST /services/{id}/update` 复测，路由放行并真实改写了 Spec（加/删环境变量各一次，服务始终 1/1）。
+
+**正确姿势**：
+
+| 目的 | 端点 |
+|---|---|
+| 改单个服务（环境变量/挂载/镜像/资源限制） | **`POST /docker/services/{id}/update?version=N`**（整体回填 Spec，`version` 是乐观锁） |
+| 改副本数 | 同样走 update 改 `Mode.Replicated.Replicas`；或改 compose `deploy.replicas` 再 `PUT /api/stacks/{id}` |
+| 建网络/卷 | `POST /docker/networks/create`、`POST /docker/volumes/create` |
+
+CLI 里对应 `svc edit`。注意：直连改 Spec **不会**同步栈文件，下次栈重新部署会被覆盖回去。
 
 **判别**：`404 page not found` 是裸文本 = 代理无路由；`{"message":"..."}` = 引擎真实响应。
 
